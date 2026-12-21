@@ -24,6 +24,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTable.OlapTableState;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
@@ -124,6 +125,10 @@ public abstract class AlterJobV2 implements Writable {
     // data before schema change finished.
     protected JobState showJobState;
 
+    // In-memory marker set once cancelImpl() begins external cleanup before writing CANCELLED editlog,
+    // so subsequent run() ticks keep retrying cancelImpl() instead of advancing a partially cleaned job.
+    protected transient String pendingCancelErrMsg = null;
+
     public AlterJobV2(String rawSql, long jobId, JobType jobType, long dbId, long tableId, String tableName,
                       long timeoutMs) {
         this.rawSql = rawSql;
@@ -167,6 +172,12 @@ public abstract class AlterJobV2 implements Writable {
             Thread.sleep(10000);
         } catch (InterruptedException ie) {
             LOG.warn("ignore InterruptedException");
+        }
+    }
+
+    protected void sleepBeforeCancelRetry() {
+        if (!FeConstants.runningUnitTest) {
+            sleepSeveralSeconds();
         }
     }
 
@@ -251,6 +262,10 @@ public abstract class AlterJobV2 implements Writable {
      *      db lock
      */
     public synchronized void run() {
+        if (pendingCancelErrMsg != null) {
+            cancelImpl(pendingCancelErrMsg);
+            return;
+        }
         if (isTimeout()) {
             cancelImpl("Timeout");
             return;

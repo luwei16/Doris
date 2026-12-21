@@ -35,6 +35,7 @@ import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.service.FrontendOptions;
@@ -46,18 +47,93 @@ import org.apache.doris.thrift.TTaskType;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Table;
-import com.google.common.collect.Table.Cell;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.Iterator;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.stream.Collectors;
 
 public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
     private static final Logger LOG = LogManager.getLogger(SchemaChangeJobV2.class);
+    static final int MAX_CANCEL_RETRY_TIMES = 3;
+    private static final int CANCEL_CLEANUP_CONCURRENCY = 16;
+    private static final ExecutorService CANCEL_CLEANUP_EXECUTOR =
+            ThreadPoolManager.newDaemonFixedThreadPool(
+                    CANCEL_CLEANUP_CONCURRENCY,
+                    CANCEL_CLEANUP_CONCURRENCY * 4,
+                    "cloud-alter-cancel-cleanup",
+                    false,
+                    new ThreadPoolExecutor.CallerRunsPolicy());
+
+    private transient boolean tabletJobsCleanedOnCancel = false;
+
+    @FunctionalInterface
+    interface CancelCleanupTask {
+        void run() throws Exception;
+    }
+
+    static boolean runBoundedCleanup(List<CancelCleanupTask> tasks, long jobId, String jobType,
+            Runnable sleepBeforeRetry) {
+        if (tasks.isEmpty()) {
+            return true;
+        }
+        List<CancelCleanupTask> pending = tasks;
+        for (int attempt = 1; attempt <= MAX_CANCEL_RETRY_TIMES && !pending.isEmpty(); attempt++) {
+            ConcurrentLinkedQueue<CancelCleanupTask> failed = new ConcurrentLinkedQueue<>();
+            if (pending.size() == 1) {
+                CancelCleanupTask singleTask = pending.get(0);
+                try {
+                    singleTask.run();
+                } catch (Exception e) {
+                    LOG.warn("tryTimes:{}, cancel {} cleanup exception, jobId:{}",
+                            attempt, jobType, jobId, e);
+                    failed.add(singleTask);
+                }
+            } else {
+                ConcurrentLinkedQueue<CancelCleanupTask> queue = new ConcurrentLinkedQueue<>(pending);
+                int workerCount = Math.min(CANCEL_CLEANUP_CONCURRENCY, pending.size());
+                List<Future<?>> futures = new ArrayList<>(workerCount);
+                int currentAttempt = attempt;
+                for (int i = 0; i < workerCount; i++) {
+                    futures.add(CANCEL_CLEANUP_EXECUTOR.submit(() -> {
+                        CancelCleanupTask task;
+                        while ((task = queue.poll()) != null) {
+                            try {
+                                task.run();
+                            } catch (Exception e) {
+                                LOG.warn("tryTimes:{}, cancel {} cleanup exception, jobId:{}",
+                                        currentAttempt, jobType, jobId, e);
+                                failed.add(task);
+                            }
+                        }
+                    }));
+                }
+                for (Future<?> future : futures) {
+                    try {
+                        future.get();
+                    } catch (Exception e) {
+                        if (e instanceof InterruptedException) {
+                            Thread.currentThread().interrupt();
+                        }
+                        LOG.warn("tryTimes:{}, waiting cancel {} cleanup worker failed, jobId:{}",
+                                attempt, jobType, jobId, e);
+                        return false;
+                    }
+                }
+            }
+            pending = new ArrayList<>(failed);
+            if (!pending.isEmpty() && attempt < MAX_CANCEL_RETRY_TIMES) {
+                sleepBeforeRetry.run();
+            }
+        }
+        return pending.isEmpty();
+    }
 
     public CloudSchemaChangeJobV2(String rawSql, long jobId, long dbId, long tableId,
             String tableName, long timeoutMs) {
@@ -105,44 +181,60 @@ public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
     }
 
     @Override
-    protected void onCancel() {
+    protected boolean onCancel() {
         if (Config.enable_check_compatibility_mode) {
-            LOG.info("skip drop shadown indexes in checking compatibility mode");
-            return;
+            LOG.info("skip drop shadow indexes in checking compatibility mode");
+            return true;
+        }
+
+        CloudInternalCatalog catalog = (CloudInternalCatalog) Env.getCurrentInternalCatalog();
+        if (!tabletJobsCleanedOnCancel) {
+            List<CancelCleanupTask> tasks = new ArrayList<>();
+            for (Table.Cell<Long, Long, Map<Long, Long>> data : partitionIndexTabletMap.cellSet()) {
+                Long partitionId = data.getRowKey();
+                Long shadowIndexId = data.getColumnKey();
+                Long originIndexId = indexIdMap.get(shadowIndexId);
+                Map<Long, Long> shadowTabletIdToOriginTabletId = data.getValue();
+                for (Map.Entry<Long, Long> entry : shadowTabletIdToOriginTabletId.entrySet()) {
+                    Long shadowTabletId = entry.getKey();
+                    Long originTabletId = entry.getValue();
+                    tasks.add(() -> catalog.removeSchemaChangeJob(jobId, dbId, tableId, originIndexId,
+                            shadowIndexId, partitionId, originTabletId, shadowTabletId));
+                }
+            }
+            if (!runBoundedCleanup(tasks, jobId, "SchemaChange", this::sleepBeforeCancelRetry)) {
+                LOG.warn("Cancel SchemaChange failed to remove all tablet jobs in ms. dbId:{}, tableId:{}, "
+                        + "jobId:{}, tabletSize:{}", dbId, tableId, jobId, tasks.size());
+                return false;
+            }
+            tabletJobsCleanedOnCancel = true;
+            LOG.info("Cancel SchemaChange. Removed SchemaChangeJobs in ms. dbId:{}, tableId:{}, jobId:{}, "
+                    + "tabletSize:{}", dbId, tableId, jobId, tasks.size());
         }
 
         List<Long> shadowIdxList = indexIdMap.keySet().stream().collect(Collectors.toList());
-        dropIndex(shadowIdxList);
-
-        long tryTimes = 1;
-        while (true) {
-            try {
-                Set<Table.Cell<Long, Long, Map<Long, Long>>> tableSet = partitionIndexTabletMap.cellSet();
-                Iterator<Cell<Long, Long, Map<Long, Long>>> it = tableSet.iterator();
-                while (it.hasNext()) {
-                    Table.Cell<Long, Long, Map<Long, Long>> data = it.next();
-                    Long partitionId = data.getRowKey();
-                    Long shadowIndexId = data.getColumnKey();
-                    Long originIndexId = indexIdMap.get(shadowIndexId);
-                    Map<Long, Long> shadowTabletIdToOriginTabletId = data.getValue();
-                    for (Map.Entry<Long, Long> entry : shadowTabletIdToOriginTabletId.entrySet()) {
-                        Long shadowTabletId = entry.getKey();
-                        Long originTabletId = entry.getValue();
-                        ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
-                                .removeSchemaChangeJob(jobId, dbId, tableId, originIndexId, shadowIndexId,
-                                        partitionId, originTabletId, shadowTabletId);
-                    }
-                    LOG.info("Cancel SchemaChange. Remove SchemaChangeJob in ms."
-                            + "dbId:{}, tableId:{}, originIndexId:{}, partitionId:{}. tabletSize:{}",
-                            dbId, tableId, originIndexId, partitionId, shadowTabletIdToOriginTabletId.size());
-                }
-                break;
-            } catch (Exception e) {
-                LOG.warn("tryTimes:{}, onCancel exception:", tryTimes, e);
-            }
-            sleepSeveralSeconds();
-            tryTimes++;
+        if (!shadowIdxList.isEmpty() && !dropIndexWithRetry(catalog, shadowIdxList)) {
+            return false;
         }
+        return true;
+    }
+
+    private boolean dropIndexWithRetry(CloudInternalCatalog catalog, List<Long> idxList) {
+        for (int tryTimes = 1; tryTimes <= MAX_CANCEL_RETRY_TIMES; tryTimes++) {
+            try {
+                catalog.dropMaterializedIndex(dbId, tableId, idxList, false);
+                LOG.info("dropIndex finished, dbId:{}, tableId:{}, jobId:{}, IdxList:{}",
+                        dbId, tableId, jobId, idxList);
+                return true;
+            } catch (Exception e) {
+                LOG.warn("drop index failed, retry times {}, dbId: {}, tableId: {}, jobId: {}, idxList: {}:",
+                        tryTimes, dbId, tableId, jobId, idxList, e);
+            }
+            if (tryTimes < MAX_CANCEL_RETRY_TIMES) {
+                sleepBeforeCancelRetry();
+            }
+        }
+        return false;
     }
 
     @Override

@@ -33,6 +33,7 @@ import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.qe.ConnectContext;
@@ -59,6 +60,7 @@ import java.util.stream.Collectors;
 
 public class CloudRollupJobV2 extends RollupJobV2 {
     private static final Logger LOG = LogManager.getLogger(CloudRollupJobV2.class);
+    private transient boolean tabletJobsCleanedOnCancel = false;
 
     public static AlterJobV2 buildCloudRollupJobV2(RollupJobV2 job) throws IllegalAccessException, AnalysisException {
         CloudRollupJobV2 ret = new CloudRollupJobV2();
@@ -133,38 +135,54 @@ public class CloudRollupJobV2 extends RollupJobV2 {
     }
 
     @Override
-    protected void onCancel() {
-        List<Long> rollupIndexList = new ArrayList<Long>();
-        rollupIndexList.add(rollupIndexId);
-        long tryTimes = 1;
-        while (true) {
-            try {
-                ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
-                    .dropMaterializedIndex(dbId, tableId, rollupIndexList, false);
-                for (Map.Entry<Long, Map<Long, Long>> partitionEntry : partitionIdToBaseRollupTabletIdMap.entrySet()) {
-                    Long partitionId = partitionEntry.getKey();
-                    Map<Long, Long> rollupTabletIdToBaseTabletId = partitionEntry.getValue();
-                    for (Map.Entry<Long, Long> tabletEntry : rollupTabletIdToBaseTabletId.entrySet()) {
-                        Long rollupTabletId = tabletEntry.getKey();
-                        Long baseTabletId = tabletEntry.getValue();
-                        ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
-                                .removeSchemaChangeJob(jobId, dbId, tableId, baseIndexId, rollupIndexId,
-                                    partitionId, baseTabletId, rollupTabletId);
-                    }
-                    LOG.info("Cancel RollupJob. Remove SchemaChangeJob in ms."
-                            + "dbId:{}, tableId:{}, rollupIndexId: {} partitionId:{}. tabletSize:{}",
-                            dbId, tableId, rollupIndexId, partitionId, rollupTabletIdToBaseTabletId.size());
-                }
-                break;
-            } catch (Exception e) {
-                LOG.warn("tryTimes:{}, onCancel exception:", tryTimes, e);
-            }
-            sleepSeveralSeconds();
-            tryTimes++;
+    protected boolean onCancel() {
+        if (Config.enable_check_compatibility_mode) {
+            LOG.info("skip drop rollup indexes in checking compatibility mode");
+            return true;
         }
 
-        LOG.info("onCancel finished, dbId:{}, tableId:{}, jobId:{}, rollupIndexList:{}",
-                dbId, tableId, jobId, rollupIndexList);
+        CloudInternalCatalog catalog = (CloudInternalCatalog) Env.getCurrentInternalCatalog();
+        if (!tabletJobsCleanedOnCancel) {
+            List<CloudSchemaChangeJobV2.CancelCleanupTask> tasks = new ArrayList<>();
+            for (Map.Entry<Long, Map<Long, Long>> partitionEntry : partitionIdToBaseRollupTabletIdMap.entrySet()) {
+                Long partitionId = partitionEntry.getKey();
+                Map<Long, Long> rollupTabletIdToBaseTabletId = partitionEntry.getValue();
+                for (Map.Entry<Long, Long> tabletEntry : rollupTabletIdToBaseTabletId.entrySet()) {
+                    Long rollupTabletId = tabletEntry.getKey();
+                    Long baseTabletId = tabletEntry.getValue();
+                    tasks.add(() -> catalog.removeSchemaChangeJob(jobId, dbId, tableId, baseIndexId,
+                            rollupIndexId, partitionId, baseTabletId, rollupTabletId));
+                }
+            }
+            if (!CloudSchemaChangeJobV2.runBoundedCleanup(
+                    tasks, jobId, "Rollup", this::sleepBeforeCancelRetry)) {
+                LOG.warn("Cancel RollupJob failed to remove all tablet jobs in ms. dbId:{}, tableId:{}, "
+                        + "jobId:{}, rollupIndexId:{}, tabletSize:{}",
+                        dbId, tableId, jobId, rollupIndexId, tasks.size());
+                return false;
+            }
+            tabletJobsCleanedOnCancel = true;
+            LOG.info("Cancel RollupJob. Removed SchemaChangeJobs in ms. dbId:{}, tableId:{}, "
+                    + "rollupIndexId:{}, tabletSize:{}", dbId, tableId, rollupIndexId, tasks.size());
+        }
+
+        List<Long> rollupIndexList = new ArrayList<Long>();
+        rollupIndexList.add(rollupIndexId);
+        for (int tryTimes = 1; tryTimes <= CloudSchemaChangeJobV2.MAX_CANCEL_RETRY_TIMES; tryTimes++) {
+            try {
+                catalog.dropMaterializedIndex(dbId, tableId, rollupIndexList, false);
+                LOG.info("onCancel finished, dbId:{}, tableId:{}, jobId:{}, rollupIndexList:{}",
+                        dbId, tableId, jobId, rollupIndexList);
+                return true;
+            } catch (Exception e) {
+                LOG.warn("tryTimes:{}, drop rollup index exception, dbId:{}, tableId:{}, jobId:{}:",
+                        tryTimes, dbId, tableId, jobId, e);
+            }
+            if (tryTimes < CloudSchemaChangeJobV2.MAX_CANCEL_RETRY_TIMES) {
+                sleepBeforeCancelRetry();
+            }
+        }
+        return false;
     }
 
     @Override

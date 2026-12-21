@@ -656,22 +656,36 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
      * cancelImpl() can be called any time any place.
      * We need to clean any possible residual of this job.
      */
+    private void pruneMeta() {
+        partitionIdToBaseRollupTabletIdMap.clear();
+        partitionIdToRollupIndex.clear();
+    }
+
     @Override
     protected boolean cancelImpl(String errMsg) {
         if (jobState.isFinalState()) {
             return false;
         }
 
+        if (pendingCancelErrMsg == null) {
+            pendingCancelErrMsg = errMsg != null ? errMsg : "";
+        }
+        AgentTaskQueue.removeBatchTask(rollupBatchTask, TTaskType.ALTER);
+        if (!onCancel()) {
+            LOG.warn("failed to run external cancel cleanup for {} job {}, will retry later", this.type, jobId);
+            return false;
+        }
+
         cancelInternal();
 
         setJobState(JobState.CANCELLED);
-        this.errMsg = errMsg;
+        this.errMsg = pendingCancelErrMsg;
         this.finishedTimeMs = System.currentTimeMillis();
+        pruneMeta();
         Env.getCurrentEnv().getEditLog().logAlterJob(this);
-        // try best to drop roll index, when job is cancelled
-        onCancel();
+        pendingCancelErrMsg = null;
 
-        LOG.info("cancel {} job {}, err: {}", this.type, jobId, errMsg);
+        LOG.info("cancel {} job {}, err: {}", this.type, jobId, this.errMsg);
         return true;
     }
 
@@ -817,11 +831,10 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
      */
     private void replayCancelled(RollupJobV2 replayedJob) {
         cancelInternal();
-        // try best to drop roll index, when job is cancelled
-        onCancel();
         setJobState(JobState.CANCELLED);
         this.finishedTimeMs = replayedJob.finishedTimeMs;
         this.errMsg = replayedJob.errMsg;
+        pruneMeta();
         LOG.info("replay cancelled rollup job: {}", jobId);
     }
 
@@ -958,8 +971,10 @@ public class RollupJobV2 extends AlterJobV2 implements GsonPostProcessable {
 
     protected void onCreateRollupReplicaDone() throws AlterCancelException {}
 
-    // try best to drop roll index, when job is cancelled
-    protected void onCancel() {}
+    // Clean up external cloud resources before persisting CANCELLED editlog.
+    protected boolean onCancel() {
+        return true;
+    }
 
     @Override
     public String toJson() {

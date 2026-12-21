@@ -869,17 +869,26 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
             return false;
         }
 
+        if (pendingCancelErrMsg == null) {
+            pendingCancelErrMsg = errMsg != null ? errMsg : "";
+        }
+        AgentTaskQueue.removeBatchTask(schemaChangeBatchTask, TTaskType.ALTER);
+        if (!onCancel()) {
+            LOG.warn("failed to run external cancel cleanup for {} job {}, will retry later", this.type, jobId);
+            return false;
+        }
+
         cancelInternal();
 
-        this.errMsg = errMsg;
+        this.errMsg = pendingCancelErrMsg;
         this.finishedTimeMs = System.currentTimeMillis();
         changeTableState(dbId, tableId, OlapTableState.NORMAL);
         LOG.info("set table's state to NORMAL when cancel, table id: {}, job id: {}", tableId, jobId);
         setJobState(JobState.CANCELLED);
-        Env.getCurrentEnv().getEditLog().logAlterJob(this);
-        LOG.info("cancel {} job {}, err: {}", this.type, jobId, errMsg);
-        onCancel();
         pruneMeta();
+        Env.getCurrentEnv().getEditLog().logAlterJob(this);
+        pendingCancelErrMsg = null;
+        LOG.info("cancel {} job {}, err: {}", this.type, jobId, this.errMsg);
 
         return true;
     }
@@ -1034,8 +1043,6 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
      */
     private void replayCancelled(SchemaChangeJobV2 replayedJob) {
         cancelInternal();
-        // try best to drop shadow index
-        onCancel();
         setJobState(JobState.CANCELLED);
         this.finishedTimeMs = replayedJob.finishedTimeMs;
         this.errMsg = replayedJob.errMsg;
@@ -1142,8 +1149,10 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
     // commit shadowIndex after the job is done in cloud mode
     protected void commitShadowIndex() throws AlterCancelException {}
 
-    // try best to drop shadow index, when job is cancelled in cloud mode
-    protected void onCancel() {}
+    // Clean up external cloud resources before persisting CANCELLED editlog.
+    protected boolean onCancel() {
+        return true;
+    }
 
     // try best to drop origin index in cloud mode
     protected void postProcessOriginIndex() {}
