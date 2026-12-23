@@ -2186,9 +2186,15 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
                 }
             }
         }
+        const bool abort_schema_change = request->action() == FinishTabletJobRequest::ABORT &&
+                                         request->job().compaction().empty() &&
+                                         request->job().has_schema_change();
         // Check if tablet has been dropped
         if (is_dropped_tablet(txn.get(), instance_id, tablet_idx.index_id(),
                               tablet_idx.partition_id())) {
+            if (abort_schema_change) {
+                response->set_schema_change_job_absent(true);
+            }
             code = MetaServiceCode::TABLET_NOT_FOUND;
             msg = fmt::format("tablet {} has been dropped", tablet_id);
             return;
@@ -2202,6 +2208,9 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
         std::string job_val;
         err = txn->get(job_key, &job_val);
         if (err != TxnErrorCode::TXN_OK) {
+            if (abort_schema_change && err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                response->set_schema_change_job_absent(true);
+            }
             SS << (err == TxnErrorCode::TXN_KEY_NOT_FOUND ? "job not found," : "internal error,")
                << " instance_id=" << instance_id << " tablet_id=" << tablet_id
                << " job=" << proto_to_json(request->job()) << " err=" << err;
@@ -2211,7 +2220,18 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
             return;
         }
         TabletJobInfoPB recorded_job;
-        recorded_job.ParseFromString(job_val);
+        if (!recorded_job.ParseFromString(job_val) && abort_schema_change) {
+            code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+            msg = "malformed tablet job";
+            return;
+        }
+        // Check ownership before reading the shadow tablet. It may already have been
+        // recycled when a new FE master retries an ABORT after losing the reply.
+        if (abort_schema_change &&
+            (!recorded_job.has_schema_change() ||
+             recorded_job.schema_change().id() != request->job().schema_change().id())) {
+            response->set_schema_change_job_absent(true);
+        }
         VLOG_DEBUG << "get tablet job, tablet_id=" << tablet_id
                    << " job=" << proto_to_json(recorded_job);
         FinishTabletJobRequest_Action action = request->action();
@@ -2264,6 +2284,9 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
             msg = ss.str();
             return;
         }
+        if (abort_schema_change) {
+            response->set_schema_change_job_absent(true);
+        }
         if (compaction_recycle_rowset_kv_put_count > 0) {
             g_bvar_compaction_recycle_rowset_kv_put_total.put(
                     {instance_id}, compaction_recycle_rowset_kv_put_count);
@@ -2277,6 +2300,7 @@ void MetaServiceImpl::finish_tablet_job(::google::protobuf::RpcController* contr
                                         FinishTabletJobResponse* response,
                                         ::google::protobuf::Closure* done) {
     RPC_PREPROCESS(finish_tablet_job, get, put, del);
+    response->clear_schema_change_job_absent();
     std::string cloud_unique_id = request->cloud_unique_id();
     instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
     if (instance_id.empty()) {

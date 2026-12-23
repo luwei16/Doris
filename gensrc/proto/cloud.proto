@@ -1891,6 +1891,8 @@ message FinishTabletJobResponse {
     optional MetaServiceResponseStatus status = 1;
     optional TabletStatsPB stats = 2;
     optional int64 alter_version = 3;
+    // ABORT only. The origin tablet is dropped or no longer owns this schema change.
+    optional bool schema_change_job_absent = 4;
 }
 
 message BeginCopyRequest {

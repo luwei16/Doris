@@ -3894,6 +3894,10 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, description = "Maximum retry times for cloud version syncer get version tasks.")
     public static int cloud_version_syncer_get_version_retry_times = 3;
 
+    @ConfField(mutable = true, description = "Persist cloud schema change cancellation cleanup for master-only "
+            + "execution. Enable only after all FEs support replaying cleanup completion records.")
+    public static boolean enable_cloud_schema_change_master_only_cleanup = false;
+
     @ConfField(mutable = true, description = "Whether to enable retry when a schema change job fails, default is true.")
     public static boolean enable_schema_change_retry = true;
 

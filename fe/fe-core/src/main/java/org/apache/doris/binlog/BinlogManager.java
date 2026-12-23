@@ -19,6 +19,7 @@ package org.apache.doris.binlog;
 
 import org.apache.doris.alter.AlterJobV2;
 import org.apache.doris.alter.IndexChangeJob;
+import org.apache.doris.alter.SchemaChangeJobV2;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
@@ -272,6 +273,9 @@ public class BinlogManager {
     }
 
     public void addAlterJobV2(AlterJobV2 alterJob, long commitSeq) {
+        if (alterJob instanceof SchemaChangeJobV2 && ((SchemaChangeJobV2) alterJob).isCancelCleanupDone()) {
+            return;
+        }
         long dbId = alterJob.getDbId();
         List<Long> tableIds = Lists.newArrayList();
         tableIds.add(alterJob.getTableId());

@@ -5707,9 +5707,21 @@ TEST(MetaServiceJobTest, CancelSC) {
                                                     "job_sc", "BE1", sc_res, 8));
     {
         FinishTabletJobResponse finish_res;
+        finish_schema_change_job(meta_service.get(), tablet_id, new_tablet_id1, "job_sc", "BE1", {},
+                                 finish_res, FinishTabletJobRequest::ABORT);
+        // A mismatched shadow is a no-op, even though the legacy status is OK.
+        ASSERT_EQ(finish_res.status().code(), MetaServiceCode::OK);
+        ASSERT_FALSE(finish_res.schema_change_job_absent());
+        finish_res.Clear();
         finish_schema_change_job(meta_service.get(), tablet_id, new_tablet_id, "job_sc", "BE1", {},
                                  finish_res, FinishTabletJobRequest::ABORT);
         ASSERT_EQ(finish_res.status().code(), MetaServiceCode::OK);
+        ASSERT_TRUE(finish_res.schema_change_job_absent());
+        finish_res.Clear();
+        // Retry after the shadow tablet is no longer available.
+        finish_schema_change_job(meta_service.get(), tablet_id, new_tablet_id + 1000, "job_sc",
+                                 "BE1", {}, finish_res, FinishTabletJobRequest::ABORT);
+        ASSERT_TRUE(finish_res.schema_change_job_absent());
     }
     {
         std::unique_ptr<Transaction> txn;
@@ -5730,6 +5742,7 @@ TEST(MetaServiceJobTest, CancelSC) {
         FinishTabletJobResponse finish_res;
         finish_schema_change_job(meta_service.get(), tablet_id, new_tablet_id, "job_sc", "BE1", {},
                                  finish_res, FinishTabletJobRequest::ABORT);
+        ASSERT_TRUE(finish_res.schema_change_job_absent());
         ASSERT_NE(finish_res.status().msg().find("unmatched job id or initiator"),
                   std::string::npos);
     }

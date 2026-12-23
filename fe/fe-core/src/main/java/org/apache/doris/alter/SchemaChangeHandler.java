@@ -2180,12 +2180,17 @@ public class SchemaChangeHandler extends AlterHandler {
         cycleCount++;
     }
 
+    private static boolean needsScheduling(AlterJobV2 job) {
+        return !job.isDone()
+                || (job instanceof SchemaChangeJobV2 && ((SchemaChangeJobV2) job).isCancelCleanupPending());
+    }
+
     private void runAlterJobV2() {
         if (Config.forbid_running_alter_job) {
             return;
         }
         runnableSchemaChangeJobV2.values().forEach(alterJobsV2 -> {
-            if (!alterJobsV2.isDone() && !activeSchemaChangeJobsV2.containsKey(alterJobsV2.getJobId())
+            if (needsScheduling(alterJobsV2) && !activeSchemaChangeJobsV2.containsKey(alterJobsV2.getJobId())
                     && activeSchemaChangeJobsV2.size() < MAX_ACTIVE_SCHEMA_CHANGE_JOB_V2_SIZE) {
                 if (FeConstants.runningUnitTest) {
                     alterJobsV2.run();
@@ -3575,7 +3580,7 @@ public class SchemaChangeHandler extends AlterHandler {
         Iterator<Map.Entry<Long, AlterJobV2>> iterator = runnableSchemaChangeJobV2.entrySet().iterator();
         while (iterator.hasNext()) {
             AlterJobV2 alterJobV2 = iterator.next().getValue();
-            if (alterJobV2.isDone()) {
+            if (!needsScheduling(alterJobV2)) {
                 iterator.remove();
             }
         }
@@ -3611,10 +3616,20 @@ public class SchemaChangeHandler extends AlterHandler {
 
     @Override
     public void replayAlterJobV2(AlterJobV2 alterJob) throws AnalysisException {
-        if (!alterJob.isDone() && !runnableSchemaChangeJobV2.containsKey(alterJob.getJobId())) {
-            runnableSchemaChangeJobV2.put(alterJob.getJobId(), alterJob);
+        long jobId = alterJob.getJobId();
+        if (alterJob instanceof SchemaChangeJobV2 && ((SchemaChangeJobV2) alterJob).isCancelCleanupDone()) {
+            // The compact record carries no job history. Do not install it or overwrite failed backends.
+            AlterJobV2 existing = alterJobsV2.get(jobId);
+            if (existing != null) {
+                existing.replay(alterJob);
+            }
+            return;
         }
         super.replayAlterJobV2(alterJob);
+        AlterJobV2 job = alterJobsV2.get(jobId);
+        if (needsScheduling(job)) {
+            runnableSchemaChangeJobV2.put(jobId, job);
+        }
     }
 
     // the invoker should keep table's write lock

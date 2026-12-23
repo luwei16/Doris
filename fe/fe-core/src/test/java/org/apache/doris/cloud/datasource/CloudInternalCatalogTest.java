@@ -104,6 +104,30 @@ public class CloudInternalCatalogTest {
     }
 
     @Test
+    public void testAbortSchemaChangeConfirmation() throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        try (MockedStatic<MetaServiceProxy> mockedProxy = Mockito.mockStatic(MetaServiceProxy.class)) {
+            mockedProxy.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            for (Cloud.MetaServiceCode code : List.of(Cloud.MetaServiceCode.OK, Cloud.MetaServiceCode.INVALID_ARGUMENT,
+                    Cloud.MetaServiceCode.TABLET_NOT_FOUND, Cloud.MetaServiceCode.JOB_ALREADY_SUCCESS)) {
+                Cloud.FinishTabletJobResponse response = Cloud.FinishTabletJobResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(code)).build();
+                Mockito.when(proxy.finishTabletJob(Mockito.any())).thenReturn(response,
+                        response.toBuilder().setSchemaChangeJobAbsent(true).build());
+                Assertions.assertFalse(catalog.removeSchemaChangeJob(1, 2, 3, 100, 101, 5, 6, 7));
+                Assertions.assertTrue(catalog.removeSchemaChangeJob(1, 2, 3, 100, 101, 5, 6, 7));
+            }
+            ArgumentCaptor<Cloud.FinishTabletJobRequest> request =
+                    ArgumentCaptor.forClass(Cloud.FinishTabletJobRequest.class);
+            Mockito.verify(proxy, Mockito.times(8)).finishTabletJob(request.capture());
+            Assertions.assertEquals(Cloud.FinishTabletJobRequest.Action.ABORT, request.getValue().getAction());
+            Assertions.assertEquals("1", request.getValue().getJob().getSchemaChange().getId());
+            Assertions.assertEquals(6, request.getValue().getJob().getIdx().getTabletId());
+            Assertions.assertEquals(7, request.getValue().getJob().getSchemaChange().getNewTabletIdx().getTabletId());
+        }
+    }
+
+    @Test
     public void testCreateTabletMetaUsesCurrentSchemaVersionAndFormat() throws Exception {
         Tablet tablet = Mockito.mock(Tablet.class);
         Replica replica = Mockito.mock(Replica.class);

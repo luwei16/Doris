@@ -34,6 +34,7 @@ import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.qe.ConnectContext;
@@ -46,18 +47,18 @@ import org.apache.doris.thrift.TTaskType;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Table;
-import com.google.common.collect.Table.Cell;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
     private static final Logger LOG = LogManager.getLogger(SchemaChangeJobV2.class);
+
+    private static final long CLEANUP_RETRY_INTERVAL_MS = 10_000;
+    private long nextCleanupAttemptMs;
 
     public CloudSchemaChangeJobV2(String rawSql, long jobId, long dbId, long tableId,
             String tableName, long timeoutMs) {
@@ -111,38 +112,89 @@ public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
             return;
         }
 
-        List<Long> shadowIdxList = indexIdMap.keySet().stream().collect(Collectors.toList());
-        dropIndex(shadowIdxList);
+        if (isCancelCleanupPending()) {
+            tryCancelCleanup();
+            return;
+        }
 
+        dropIndex(List.copyOf(indexIdMap.keySet()));
         long tryTimes = 1;
         while (true) {
             try {
-                Set<Table.Cell<Long, Long, Map<Long, Long>>> tableSet = partitionIndexTabletMap.cellSet();
-                Iterator<Cell<Long, Long, Map<Long, Long>>> it = tableSet.iterator();
-                while (it.hasNext()) {
-                    Table.Cell<Long, Long, Map<Long, Long>> data = it.next();
-                    Long partitionId = data.getRowKey();
-                    Long shadowIndexId = data.getColumnKey();
-                    Long originIndexId = indexIdMap.get(shadowIndexId);
-                    Map<Long, Long> shadowTabletIdToOriginTabletId = data.getValue();
-                    for (Map.Entry<Long, Long> entry : shadowTabletIdToOriginTabletId.entrySet()) {
-                        Long shadowTabletId = entry.getKey();
-                        Long originTabletId = entry.getValue();
-                        ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
-                                .removeSchemaChangeJob(jobId, dbId, tableId, originIndexId, shadowIndexId,
-                                        partitionId, originTabletId, shadowTabletId);
-                    }
-                    LOG.info("Cancel SchemaChange. Remove SchemaChangeJob in ms."
-                            + "dbId:{}, tableId:{}, originIndexId:{}, partitionId:{}. tabletSize:{}",
-                            dbId, tableId, originIndexId, partitionId, shadowTabletIdToOriginTabletId.size());
-                }
-                break;
+                abortTabletJobs();
+                return;
             } catch (Exception e) {
                 LOG.warn("tryTimes:{}, onCancel exception:", tryTimes, e);
             }
             sleepSeveralSeconds();
             tryTimes++;
         }
+    }
+
+    @Override
+    public synchronized void run() {
+        if (isCancelCleanupPending()) {
+            if (System.currentTimeMillis() >= nextCleanupAttemptMs
+                    && Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2().get(jobId) == this) {
+                tryCancelCleanup();
+            }
+        } else if (!isDone()) {
+            super.run();
+        }
+    }
+
+    private boolean canCleanup() {
+        return !Config.enable_check_compatibility_mode && !Env.isCheckpointThread() && Env.getCurrentEnv().isMaster();
+    }
+
+    // Both the initial attempt and takeover run under the job lock. Leave the job runnable on failure.
+    private void tryCancelCleanup() {
+        if (!canCleanup()) {
+            return;
+        }
+        try {
+            // MS needs the shadow tablet metadata to process ABORT. Drop the index only afterwards.
+            if (!abortTabletJobs() || !canCleanup()) {
+                return;
+            }
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .dropMaterializedIndex(dbId, tableId, List.copyOf(indexIdMap.keySet()), false);
+        } catch (Exception e) {
+            nextCleanupAttemptMs = System.currentTimeMillis() + CLEANUP_RETRY_INTERVAL_MS;
+            LOG.warn("Will retry cancelled schema change cleanup, jobId: {}", jobId, e);
+            return;
+        }
+        if (!canCleanup()) {
+            return;
+        }
+        CloudSchemaChangeJobV2 completion = new CloudSchemaChangeJobV2();
+        completion.jobId = jobId;
+        completion.dbId = dbId;
+        completion.tableId = tableId;
+        completion.finishedTimeMs = finishedTimeMs;
+        completion.setJobState(JobState.CANCELLED);
+        completion.cancelCleanupPending = false;
+        Env.getCurrentEnv().getEditLog().logAlterJob(completion);
+        finishCancelCleanup();
+    }
+
+    private boolean abortTabletJobs() throws DdlException {
+        CloudInternalCatalog catalog = (CloudInternalCatalog) Env.getCurrentInternalCatalog();
+        for (Table.Cell<Long, Long, Map<Long, Long>> cell : partitionIndexTabletMap.cellSet()) {
+            long shadowIndexId = cell.getColumnKey();
+            long originIndexId = indexIdMap.get(shadowIndexId);
+            for (Map.Entry<Long, Long> entry : cell.getValue().entrySet()) {
+                if (isCancelCleanupPending() && !canCleanup()) {
+                    return false;
+                }
+                boolean removed = catalog.removeSchemaChangeJob(jobId, dbId, tableId, originIndexId,
+                        shadowIndexId, cell.getRowKey(), entry.getValue(), entry.getKey());
+                if (!removed && isCancelCleanupPending()) {
+                    throw new DdlException("Unconfirmed schema change abort for tablet " + entry.getValue());
+                }
+            }
+        }
+        return true;
     }
 
     @Override

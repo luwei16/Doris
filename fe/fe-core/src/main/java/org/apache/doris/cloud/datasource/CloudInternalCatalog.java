@@ -1286,7 +1286,7 @@ public class CloudInternalCatalog extends InternalCatalog {
         }
     }
 
-    public void removeSchemaChangeJob(long jobId, long dbId, long tableId, long indexId, long newIndexId,
+    public boolean removeSchemaChangeJob(long jobId, long dbId, long tableId, long indexId, long newIndexId,
             long partitionId, long tabletId, long newTabletId)
             throws DdlException {
         Cloud.FinishTabletJobRequest.Builder finishTabletJobRequestBuilder =
@@ -1344,9 +1344,18 @@ public class CloudInternalCatalog extends InternalCatalog {
             sleepSeveralMs();
         }
 
-        if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-            LOG.warn("finishTabletJob response: {} ", response);
+        MetaServiceCode code = response.getStatus().getCode();
+        // OK can also mean a no-op for a mismatched shadow. Only the origin job
+        // check or a committed ABORT proves that this job no longer owns the tablet.
+        if (code == MetaServiceCode.OK) {
+            return response.getSchemaChangeJobAbsent();
         }
+        if (response.getSchemaChangeJobAbsent() && (code == MetaServiceCode.INVALID_ARGUMENT
+                || code == MetaServiceCode.TABLET_NOT_FOUND || code == MetaServiceCode.JOB_ALREADY_SUCCESS)) {
+            return true;
+        }
+        LOG.warn("finishTabletJob response: {} ", response);
+        return false;
     }
 
     @Override

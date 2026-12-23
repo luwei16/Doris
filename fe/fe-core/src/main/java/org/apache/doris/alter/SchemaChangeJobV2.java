@@ -151,6 +151,24 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
     @SerializedName(value = "columnSeqMapping")
     protected Map<String, List<String>> columnSeqMapping = Maps.newHashMap();
 
+    // Null keeps legacy replay semantics. Only cloud cancellations write a pending decision (true)
+    // followed by a compact completion record (false) using the same alter job log.
+    @SerializedName("cancelCleanupPending")
+    protected volatile Boolean cancelCleanupPending;
+
+    boolean isCancelCleanupPending() {
+        return Boolean.TRUE.equals(cancelCleanupPending);
+    }
+
+    public boolean isCancelCleanupDone() {
+        return Boolean.FALSE.equals(cancelCleanupPending);
+    }
+
+    @Override
+    public boolean isExpire() {
+        return super.isExpire() && !isCancelCleanupPending();
+    }
+
     // save all schema change tasks
     AgentBatchTask schemaChangeBatchTask = new AgentBatchTask();
 
@@ -222,7 +240,9 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
      * these data structures must not used in getInfo method
      */
     private void pruneMeta() {
-        partitionIndexTabletMap.clear();
+        if (!isCancelCleanupPending()) {
+            partitionIndexTabletMap.clear();
+        }
         partitionIndexMap.clear();
         indexSchemaMap.clear();
         indexShortKeyMap.clear();
@@ -875,6 +895,13 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
         this.finishedTimeMs = System.currentTimeMillis();
         changeTableState(dbId, tableId, OlapTableState.NORMAL);
         LOG.info("set table's state to NORMAL when cancel, table id: {}, job id: {}", tableId, jobId);
+        if (this instanceof CloudSchemaChangeJobV2 && Config.enable_cloud_schema_change_master_only_cleanup) {
+            cancelCleanupPending = true;
+            if (jobState == JobState.PENDING) {
+                // No alter tasks can have been submitted yet. Shadow tablets may not even exist.
+                partitionIndexTabletMap.clear();
+            }
+        }
         setJobState(JobState.CANCELLED);
         Env.getCurrentEnv().getEditLog().logAlterJob(this);
         LOG.info("cancel {} job {}, err: {}", this.type, jobId, errMsg);
@@ -1029,13 +1056,30 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
         pruneMeta();
     }
 
-    /**
-     * Replay job in CANCELLED state.
-     */
+    protected void finishCancelCleanup() {
+        if (isCancelCleanupPending()) {
+            partitionIndexTabletMap.clear();
+            cancelCleanupPending = false;
+        }
+    }
+
     private void replayCancelled(SchemaChangeJobV2 replayedJob) {
+        if (replayedJob.isCancelCleanupDone()) {
+            // A later DDL may already own this table. Never replay local cancellation twice.
+            finishCancelCleanup();
+            return;
+        }
+        if (this != replayedJob && cancelCleanupPending != null) {
+            return;
+        }
         cancelInternal();
-        // try best to drop shadow index
-        onCancel();
+        if (replayedJob.isCancelCleanupPending()) {
+            partitionIndexTabletMap = replayedJob.partitionIndexTabletMap;
+            indexIdMap = replayedJob.indexIdMap;
+            cancelCleanupPending = true;
+        } else {
+            onCancel();
+        }
         setJobState(JobState.CANCELLED);
         this.finishedTimeMs = replayedJob.finishedTimeMs;
         this.errMsg = replayedJob.errMsg;
